@@ -1,11 +1,11 @@
 import { Plus } from "lucide-react";
 
-export type AppSection = "library" | "favorites" | "voices" | "reader";
+export type AppSection = "library" | "studio" | "favorites" | "voices" | "reader";
 
 interface TopBarProps {
   activeSection: AppSection;
   favoriteCount: number;
-  onNavigate: (section: "library" | "favorites" | "voices") => void;
+  onNavigate: (section: "library" | "studio" | "favorites" | "voices") => void;
   onOpenNewArticle: () => void;
 }
 
@@ -42,6 +42,18 @@ export function TopBar({
             }`}
           >
             បណ្ណាល័យ
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate("studio")}
+            className={`cursor-pointer whitespace-nowrap shrink-0 border-b-2 py-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1E3A8A] dark:focus-visible:outline-[#60A5FA] ${
+              activeSection === "studio"
+                ? "border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]"
+                : "border-transparent text-[#57534E] hover:text-[#1C1917] dark:text-[#A8A29E] dark:hover:text-[#F5F2EB]"
+            }`}
+          >
+            បង្កើតសំឡេង
           </button>
 
           <button

@@ -1,11 +1,15 @@
 import "dotenv/config";
+import { execFile } from "child_process";
 import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
+import { promisify } from "util";
 import { createServer as createViteServer } from "vite";
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -631,6 +635,228 @@ const inflightTtsRequests = new Map<
   Promise<{ audioBase64: string; mimeType: string; provider: string }>
 >();
 
+const EXPORT_CACHE_DIR = "/tmp/reaksmey-exports";
+try {
+  fs.mkdirSync(EXPORT_CACHE_DIR, { recursive: true });
+} catch {
+  // Ignore if tmp directory is not writable
+}
+
+function splitKhmerTextIntoSmartChunks(rawText: string, maxChars = 250): string[] {
+  const normalized = rawText
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+  if (!normalized) return [];
+
+  // Split into natural sentences along Khmer & Latin sentence boundaries and newlines
+  const rawSegments = normalized
+    .split(/(?<=[។៕?!])|(?<=\.)\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const fineSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg.length <= maxChars) {
+      fineSegments.push(seg);
+      continue;
+    }
+    // Further split very long sentences on secondary pauses or spaces
+    const subParts = seg
+      .split(/(?<=[៖,;、\s])/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    let buf = "";
+    for (const part of subParts) {
+      if (buf && buf.length + part.length + 1 > maxChars) {
+        fineSegments.push(buf.trim());
+        buf = part;
+      } else {
+        buf = buf ? `${buf} ${part}` : part;
+      }
+    }
+    if (buf.trim()) {
+      // Final hard wrap safeguard if a single token exceeds maxChars
+      let rest = buf.trim();
+      while (rest.length > maxChars) {
+        fineSegments.push(rest.slice(0, maxChars));
+        rest = rest.slice(maxChars);
+      }
+      if (rest) fineSegments.push(rest);
+    }
+  }
+
+  // Merge consecutive short sentences up to maxChars for natural VoxCPM2 phrasing
+  const chunks: string[] = [];
+  let current = "";
+  for (const seg of fineSegments) {
+    const candidate = current ? `${current}\n${seg}` : seg;
+    if (current && candidate.length > maxChars) {
+      chunks.push(current);
+      current = seg;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+async function synthesizeChunkWithCache(
+  text: string,
+  voiceProfile: KiriVoiceStyle
+): Promise<{ audioBase64: string; mimeType: string; provider: string; cached: boolean }> {
+  const useKiriDirect =
+    Boolean(process.env.KIRI_API_KEY?.trim()) && !voiceProfile.isVoxCpmPreset;
+  const providerKey = useKiriDirect ? "kiritts" : "voxcpm2";
+  const cacheKey = `${providerKey}::${voiceProfile.id}::${text}`;
+
+  const cached = getCachedAudio(cacheKey);
+  if (cached) {
+    return { ...cached, cached: true };
+  }
+
+  let pending = inflightTtsRequests.get(cacheKey);
+  if (!pending) {
+    pending = (
+      useKiriDirect
+        ? synthesizeViaKiriTtsApi(text, voiceProfile)
+        : synthesizeViaVoxCpm2(text, voiceProfile)
+    ).finally(() => {
+      inflightTtsRequests.delete(cacheKey);
+    });
+    inflightTtsRequests.set(cacheKey, pending);
+  }
+
+  const result = await pending;
+  setCachedAudio(cacheKey, result);
+  return { ...result, cached: false };
+}
+
+async function stitchAndExportAudio(options: {
+  audioId: string;
+  chunkBuffers: Array<{ buffer: Buffer; mimeType: string }>;
+  speed: number;
+}): Promise<{
+  mp3Path: string;
+  wavPath: string;
+  durationSeconds: number;
+  mp3SizeBytes: number;
+  wavSizeBytes: number;
+}> {
+  const { audioId, chunkBuffers, speed } = options;
+  const mp3Path = path.join(EXPORT_CACHE_DIR, `${audioId}.mp3`);
+  const wavPath = path.join(EXPORT_CACHE_DIR, `${audioId}.wav`);
+  const metaPath = path.join(EXPORT_CACHE_DIR, `${audioId}.meta.json`);
+
+  if (fs.existsSync(mp3Path) && fs.existsSync(wavPath) && fs.existsSync(metaPath)) {
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+      durationSeconds: number;
+      mp3SizeBytes: number;
+      wavSizeBytes: number;
+    };
+    return { mp3Path, wavPath, ...meta };
+  }
+
+  const workDir = path.join(EXPORT_CACHE_DIR, `tmp-${audioId}-${Date.now()}`);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    const inputArgs: string[] = [];
+    const filterParts: string[] = [];
+
+    chunkBuffers.forEach((chunk, idx) => {
+      const ext = chunk.mimeType.includes("wav") ? "wav" : "mp3";
+      const filePath = path.join(workDir, `chunk_${idx}.${ext}`);
+      fs.writeFileSync(filePath, chunk.buffer);
+      inputArgs.push("-i", filePath);
+      filterParts.push(
+        `[${idx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=mono[a${idx}]`
+      );
+    });
+
+    const concatInputs = chunkBuffers.map((_, idx) => `[a${idx}]`).join("");
+    const clampedSpeed = Math.min(2.0, Math.max(0.5, Number(speed.toFixed(2))));
+    const needsSpeed = Math.abs(clampedSpeed - 1.0) >= 0.02;
+
+    const filterComplex = needsSpeed
+      ? `${filterParts.join(";")};${concatInputs}concat=n=${chunkBuffers.length}:v=0:a=1[stitched];[stitched]atempo=${clampedSpeed.toFixed(2)},asplit=2[out_wav][out_mp3]`
+      : `${filterParts.join(";")};${concatInputs}concat=n=${chunkBuffers.length}:v=0:a=1,asplit=2[out_wav][out_mp3]`;
+
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        ...inputArgs,
+        "-filter_complex",
+        filterComplex,
+        "-map",
+        "[out_wav]",
+        "-c:a",
+        "pcm_s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        wavPath,
+        "-map",
+        "[out_mp3]",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        mp3Path,
+      ],
+      { timeout: 45000 }
+    );
+
+    const wavSizeBytes = fs.statSync(wavPath).size;
+    const mp3SizeBytes = fs.statSync(mp3Path).size;
+    const pcmDataBytes = Math.max(0, wavSizeBytes - 44);
+    const durationSeconds = Number((pcmDataBytes / (44100 * 2)).toFixed(2));
+
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({ durationSeconds, mp3SizeBytes, wavSizeBytes }),
+      "utf8"
+    );
+
+    return { mp3Path, wavPath, durationSeconds, mp3SizeBytes, wavSizeBytes };
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failures
+    }
+  }
+}
+
+function sanitizeDownloadFilename(rawName: unknown, ext: "mp3" | "wav"): {
+  asciiFallback: string;
+  utf8Name: string;
+} {
+  const cleaned =
+    typeof rawName === "string"
+      ? rawName
+          .replace(/[\r\n"\\/:*?<>|]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80)
+      : "";
+  const baseName = cleaned || "reaksmey-khmer-audio";
+  const asciiBase =
+    baseName.replace(/[^\x20-\x7E]/g, "").replace(/\s+/g, "-").replace(/^-+|-+$/g, "") ||
+    "reaksmey-khmer-audio";
+  return {
+    asciiFallback: `${asciiBase}.${ext}`,
+    utf8Name: `${baseName}.${ext}`,
+  };
+}
+
 // Cache uploaded reference audio paths on VoxCPM2 Gradio server per voiceId
 const voxCpmUploadedRefCache = new Map<string, string>();
 
@@ -915,39 +1141,14 @@ async function startServer() {
       const voiceProfile =
         catalog.voices.find((v) => v.id === voiceId) || catalog.voices[0];
 
-      const useKiriDirect =
-        Boolean(process.env.KIRI_API_KEY?.trim()) && !voiceProfile.isVoxCpmPreset;
-      const providerKey = useKiriDirect ? "kiritts" : "voxcpm2";
-      const cacheKey = `${providerKey}::${voiceProfile.id}::${rawText}`;
-      const cached = getCachedAudio(cacheKey);
-      if (cached) {
-        res.json({
-          ...cached,
-          voiceId: voiceProfile.id,
-          cached: true,
-        });
-        return;
-      }
-
-      let pending = inflightTtsRequests.get(cacheKey);
-      if (!pending) {
-        pending = (
-          useKiriDirect
-            ? synthesizeViaKiriTtsApi(rawText, voiceProfile)
-            : synthesizeViaVoxCpm2(rawText, voiceProfile)
-        ).finally(() => {
-          inflightTtsRequests.delete(cacheKey);
-        });
-        inflightTtsRequests.set(cacheKey, pending);
-      }
-
-      const result = await pending;
-      setCachedAudio(cacheKey, result);
+      const result = await synthesizeChunkWithCache(rawText, voiceProfile);
 
       res.json({
-        ...result,
+        audioBase64: result.audioBase64,
+        mimeType: result.mimeType,
+        provider: result.provider,
         voiceId: voiceProfile.id,
-        cached: false,
+        cached: result.cached,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -956,6 +1157,177 @@ async function startServer() {
         error: "មិនអាចបង្កើតសំឡេងតាមរយៈ VoxCPM2 បានទេនៅពេលនេះ។ សូមព្យាយាមម្តងទៀត។",
       });
     }
+  });
+
+  // Smart Studio Synthesis & FFmpeg MP3/WAV Export (supports optional ?stream=1 SSE progress)
+  app.post("/api/tts/studio", async (req, res) => {
+    const wantsStream = req.query.stream === "1";
+    const sendSse = (event: string, payload: unknown) => {
+      if (!wantsStream || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const rawText = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+      const voiceId = typeof req.body?.voiceId === "string" ? req.body.voiceId.toLowerCase() : "maly";
+      const rawSpeed = typeof req.body?.speed === "number" ? req.body.speed : 1.0;
+      const speed = Math.min(2.0, Math.max(0.5, Number.isFinite(rawSpeed) ? rawSpeed : 1.0));
+      const previewFormat = req.body?.previewFormat === "wav" ? "wav" : "mp3";
+
+      if (!rawText) {
+        res.status(400).json({ error: "សូមបញ្ចូលអត្ថបទភាសាខ្មែរជាមុនសិន។" });
+        return;
+      }
+
+      if (rawText.length > 8000) {
+        res.status(400).json({
+          error: "អត្ថបទវែងពេក (អតិបរមា ៨,០០០ តួអក្សរ)។ សូមបំបែកជាផ្នែកខ្លីជាងនេះ។",
+        });
+        return;
+      }
+
+      const chunks = splitKhmerTextIntoSmartChunks(rawText, 250);
+      if (chunks.length === 0) {
+        res.status(400).json({ error: "សូមបញ្ចូលអត្ថបទភាសាខ្មែរជាមុនសិន។" });
+        return;
+      }
+
+      if (chunks.length > 40) {
+        res.status(400).json({
+          error: "អត្ថបទមានផ្នែកច្រើនពេកសម្រាប់ការបង្កើតឯកសារតែមួយ។",
+        });
+        return;
+      }
+
+      if (wantsStream) {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders?.();
+      }
+
+      const catalog = await syncVoicesFromKiriTts(false);
+      const voiceProfile =
+        catalog.voices.find((v) => v.id === voiceId) || catalog.voices[0];
+
+      const useKiriDirect =
+        Boolean(process.env.KIRI_API_KEY?.trim()) && !voiceProfile.isVoxCpmPreset;
+      const providerKey = useKiriDirect ? "kiritts" : "voxcpm2";
+      const audioId = crypto
+        .createHash("sha256")
+        .update(`${providerKey}::${voiceProfile.id}::${speed.toFixed(2)}::${chunks.join("\n")}`)
+        .digest("hex")
+        .slice(0, 32);
+
+      const cachedMp3Path = path.join(EXPORT_CACHE_DIR, `${audioId}.mp3`);
+      const cachedWavPath = path.join(EXPORT_CACHE_DIR, `${audioId}.wav`);
+      const cachedMetaPath = path.join(EXPORT_CACHE_DIR, `${audioId}.meta.json`);
+
+      let exportResult: {
+        mp3Path: string;
+        wavPath: string;
+        durationSeconds: number;
+        mp3SizeBytes: number;
+        wavSizeBytes: number;
+      };
+      let fromCache = false;
+
+      if (
+        fs.existsSync(cachedMp3Path) &&
+        fs.existsSync(cachedWavPath) &&
+        fs.existsSync(cachedMetaPath)
+      ) {
+        fromCache = true;
+        sendSse("progress", { currentChunk: chunks.length, totalChunks: chunks.length });
+        const meta = JSON.parse(fs.readFileSync(cachedMetaPath, "utf8")) as {
+          durationSeconds: number;
+          mp3SizeBytes: number;
+          wavSizeBytes: number;
+        };
+        exportResult = {
+          mp3Path: cachedMp3Path,
+          wavPath: cachedWavPath,
+          ...meta,
+        };
+      } else {
+        const chunkBuffers: Array<{ buffer: Buffer; mimeType: string }> = [];
+        for (let i = 0; i < chunks.length; i++) {
+          sendSse("progress", { currentChunk: i + 1, totalChunks: chunks.length });
+          const synthesized = await synthesizeChunkWithCache(chunks[i], voiceProfile);
+          chunkBuffers.push({
+            buffer: Buffer.from(synthesized.audioBase64, "base64"),
+            mimeType: synthesized.mimeType,
+          });
+        }
+
+        exportResult = await stitchAndExportAudio({
+          audioId,
+          chunkBuffers,
+          speed,
+        });
+      }
+
+      const previewPath =
+        previewFormat === "wav" ? exportResult.wavPath : exportResult.mp3Path;
+      const previewBuffer = fs.readFileSync(previewPath);
+      const payload = {
+        audioId,
+        voiceId: voiceProfile.id,
+        speed: Number(speed.toFixed(2)),
+        chunkCount: chunks.length,
+        durationSeconds: exportResult.durationSeconds,
+        mp3SizeBytes: exportResult.mp3SizeBytes,
+        wavSizeBytes: exportResult.wavSizeBytes,
+        audioBase64: previewBuffer.toString("base64"),
+        mimeType: previewFormat === "wav" ? "audio/wav" : "audio/mpeg",
+        downloadMp3Url: `/api/tts/download/${audioId}?format=mp3`,
+        downloadWavUrl: `/api/tts/download/${audioId}?format=wav`,
+        cached: fromCache,
+      };
+
+      if (wantsStream) {
+        sendSse("complete", payload);
+        res.end();
+      } else {
+        res.json(payload);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[Studio TTS Export Warning]", message);
+      const friendlyError =
+        "មិនអាចបង្កើតឯកសារសំឡេង MP3 / WAV បានទេនៅពេលនេះ។ សូមព្យាយាមម្តងទៀត។";
+      if (wantsStream && res.headersSent) {
+        sendSse("error", { error: friendlyError });
+        res.end();
+      } else {
+        res.status(502).json({ error: friendlyError });
+      }
+    }
+  });
+
+  // Download finished MP3 or WAV audio file cleanly
+  app.get("/api/tts/download/:audioId", (req, res) => {
+    const audioId = req.params.audioId;
+    if (!/^[a-f0-9]{16,64}$/.test(audioId)) {
+      res.status(400).json({ error: "Invalid audio id" });
+      return;
+    }
+
+    const format = req.query.format === "wav" ? "wav" : "mp3";
+    const filePath = path.join(EXPORT_CACHE_DIR, `${audioId}.${format}`);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: "រកមិនឃើញឯកសារសំឡេងទេ។ សូមបង្កើតសំឡេងជាមុនសិន។" });
+      return;
+    }
+
+    const { asciiFallback, utf8Name } = sanitizeDownloadFilename(req.query.name, format);
+    res.setHeader("Content-Type", format === "wav" ? "audio/wav" : "audio/mpeg");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(utf8Name)}`
+    );
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.sendFile(filePath);
   });
 
   // Pre-warm voice catalog on startup

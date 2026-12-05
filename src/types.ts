@@ -52,3 +52,24 @@ export interface ReaderPreferences {
   fontStyle: FontStyleOption;
   darkMode: boolean;
 }
+
+export interface StudioAudioExportResult {
+  audioId: string;
+  voiceId: string;
+  speed: number;
+  chunkCount: number;
+  durationSeconds: number;
+  mp3SizeBytes: number;
+  wavSizeBytes: number;
+  audioBase64: string;
+  mimeType: string;
+  downloadMp3Url: string;
+  downloadWavUrl: string;
+  cached: boolean;
+}
+
+export interface StudioProgressEvent {
+  currentChunk: number;
+  totalChunks: number;
+}
+

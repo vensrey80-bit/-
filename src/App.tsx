@@ -1,8 +1,9 @@
-import { BookOpen, Heart, Play, Search, SlidersHorizontal, Volume2 } from "lucide-react";
+import { BookOpen, FileAudio, Heart, Play, Search, SlidersHorizontal, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArticleCard } from "./components/ArticleCard";
 import { ArticleReaderView } from "./components/ArticleReaderView";
 import { CustomArticleModal } from "./components/CustomArticleModal";
+import { SmartAudioStudio } from "./components/SmartAudioStudio";
 import { AppSection, TopBar } from "./components/TopBar";
 import { VoiceStylePanel } from "./components/VoiceStylePanel";
 import { CURATED_KHMER_ARTICLES, splitKhmerSentences } from "./data/articles";
@@ -339,6 +340,15 @@ export default function App() {
 
                     <button
                       type="button"
+                      onClick={() => setSection("studio")}
+                      className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-[#E5DFD3] bg-[#FBF9F5] px-4 py-3 text-sm font-medium text-[#1C1917] transition-colors hover:bg-[#F2EDE4] dark:border-[#2C2924] dark:bg-[#141311] dark:text-[#F5F2EB] dark:hover:bg-[#2A2621]"
+                    >
+                      <FileAudio className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>បង្កើតសំឡេង MP3 / WAV</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => setSection("voices")}
                       className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-[#E5DFD3] bg-[#FBF9F5] px-4 py-3 text-sm font-medium text-[#1C1917] transition-colors hover:bg-[#F2EDE4] dark:border-[#2C2924] dark:bg-[#141311] dark:text-[#F5F2EB] dark:hover:bg-[#2A2621]"
                     >
@@ -529,6 +539,35 @@ export default function App() {
               )}
             </section>
           </div>
+        )}
+
+        {section === "studio" && (
+          <SmartAudioStudio
+            voices={voices}
+            selectedVoiceId={preferences.voiceId}
+            speed={preferences.speed}
+            onSelectVoice={handleSelectVoice}
+            onChangeSpeed={(speed) =>
+              setPreferences((prev) => ({ ...prev, speed }))
+            }
+            onSaveAsArticle={(articleTitle, articleContent) => {
+              const id = `studio-${Date.now()}`;
+              const newArticle: KhmerArticle = {
+                id,
+                title: articleTitle,
+                subtitle: articleContent.slice(0, 90) + (articleContent.length > 90 ? "..." : ""),
+                category: "ផ្ទាល់ខ្លួន",
+                audienceKh: "អ្នកប្រើប្រាស់គ្រប់វ័យ",
+                readingMinutes: Math.max(1, Math.ceil(articleContent.length / 650)),
+                authorOrSource: "បង្កើតពីស្ទូឌីយោ",
+                content: articleContent,
+                isCustom: true,
+                createdAt: new Date().toISOString(),
+              };
+              setCustomArticles((prev) => [newArticle, ...prev]);
+              setFavoriteIds((prev) => (prev.includes(id) ? prev : [id, ...prev]));
+            }}
+          />
         )}
 
         {section === "favorites" && (

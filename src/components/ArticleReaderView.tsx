@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   ArrowLeft,
+  Download,
   Heart,
   Loader2,
   Pause,
@@ -11,13 +12,21 @@ import {
   Trash2,
   Volume2,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   FontSizeOption,
   FontStyleOption,
   KhmerArticle,
   KiriVoiceStyle,
+  StudioAudioExportResult,
+  StudioProgressEvent,
 } from "../types";
+import {
+  formatAudioDuration,
+  formatFileSize,
+  generateStudioAudioWithProgress,
+  triggerAudioFileDownload,
+} from "../utils/studioExport";
 import { SpeedAndComfortControls } from "./SpeedAndComfortControls";
 
 interface ArticleReaderViewProps {
@@ -84,8 +93,52 @@ export function ArticleReaderView({
   onOpenVoiceCatalog,
 }: ArticleReaderViewProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  const [exportState, setExportState] = useState<{
+    key: string;
+    result: StudioAudioExportResult;
+  } | null>(null);
+  const [exportProgress, setExportProgress] = useState<StudioProgressEvent | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<"mp3" | "wav" | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
   const activeVoice =
     voices.find((v) => v.id === selectedVoiceId) || voices[0];
+  const currentExportKey = `${article.id}::${selectedVoiceId}::${speed.toFixed(2)}`;
+  const readyExport = exportState?.key === currentExportKey ? exportState.result : null;
+
+  useEffect(() => {
+    setExportError(null);
+  }, [currentExportKey]);
+
+  const handleExportArticle = async (format: "mp3" | "wav") => {
+    setExportError(null);
+    setExportingFormat(format);
+    try {
+      let result = readyExport;
+      if (!result) {
+        result = await generateStudioAudioWithProgress({
+          text: article.content,
+          voiceId: selectedVoiceId,
+          speed,
+          previewFormat: format,
+          onProgress: (ev) => setExportProgress(ev),
+        });
+        setExportState({ key: currentExportKey, result });
+      }
+      const downloadUrl =
+        format === "wav" ? result.downloadWavUrl : result.downloadMp3Url;
+      await triggerAudioFileDownload(downloadUrl, article.title, format);
+    } catch (err: unknown) {
+      setExportError(
+        err instanceof Error
+          ? err.message
+          : "មិនអាចបង្កើតឯកសារសំឡេង MP3 / WAV បានទេ។"
+      );
+    } finally {
+      setExportingFormat(null);
+      setExportProgress(null);
+    }
+  };
 
   const progressPercent =
     sentences.length > 0
@@ -418,6 +471,92 @@ export function ArticleReaderView({
               </button>
             </div>
           )}
+
+          {/* Smart Full-Article MP3 / WAV Export */}
+          <div className="rounded-xl border border-[#E5DFD3] bg-white p-4 space-y-3 dark:border-[#2C2924] dark:bg-[#1E1C19]">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F2EB]">
+                ទាញយកសំឡេងអត្ថបទពេញ (MP3 / WAV)
+              </h2>
+              <p className="text-xs leading-relaxed text-[#78716C] dark:text-[#A8A29E]">
+                បង្កើតជាឯកសារសំឡេងរួចរាល់តាមសំឡេង{" "}
+                <span className="font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                  {activeVoice?.khmerName || "ម៉ាលី"}
+                </span>{" "}
+                ក្នុងល្បឿន{" "}
+                <span className="font-mono-tabular font-medium text-[#1C1917] dark:text-[#F5F2EB]">
+                  {speed.toFixed(2)}×
+                </span>
+                ។
+              </p>
+            </div>
+
+            {readyExport && (
+              <p className="text-xs text-[#15803D] dark:text-[#4ADE80]">
+                រួចរាល់ ({formatAudioDuration(readyExport.durationSeconds)}) · MP3{" "}
+                <span className="font-mono-tabular">
+                  {formatFileSize(readyExport.mp3SizeBytes)}
+                </span>{" "}
+                · WAV{" "}
+                <span className="font-mono-tabular">
+                  {formatFileSize(readyExport.wavSizeBytes)}
+                </span>
+              </p>
+            )}
+
+            {exportingFormat && exportProgress && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E5DFD3] dark:bg-[#2C2924]">
+                  <div
+                    className="h-full bg-[#1E3A8A] transition-all duration-300 dark:bg-[#60A5FA]"
+                    style={{
+                      width: `${Math.max(
+                        10,
+                        Math.round((exportProgress.currentChunk / Math.max(1, exportProgress.totalChunks)) * 100)
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E]">
+                  កំពុងរៀបចំផ្នែកទី {exportProgress.currentChunk} / {exportProgress.totalChunks}...
+                </p>
+              </div>
+            )}
+
+            {exportError && (
+              <p className="text-xs text-[#991B1B] dark:text-[#FCA5A5]">{exportError}</p>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={exportingFormat !== null}
+                onClick={() => void handleExportArticle("mp3")}
+                className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:opacity-60 dark:bg-[#2563EB] dark:hover:bg-[#3B82F6]"
+              >
+                {exportingFormat === "mp3" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>ទាញយក MP3</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportingFormat !== null}
+                onClick={() => void handleExportArticle("wav")}
+                className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E5DFD3] bg-[#FBF9F5] px-3 py-2 text-xs font-semibold text-[#1C1917] transition-colors hover:bg-[#F2EDE4] disabled:opacity-60 dark:border-[#2C2924] dark:bg-[#141311] dark:text-[#F5F2EB] dark:hover:bg-[#2A2621]"
+              >
+                {exportingFormat === "wav" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>ទាញយក WAV</span>
+              </button>
+            </div>
+          </div>
         </aside>
       </div>
     </div>
