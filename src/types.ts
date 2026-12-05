@@ -63,6 +63,7 @@ export interface StudioAudioExportResult {
   wavSizeBytes: number;
   audioBase64: string;
   mimeType: string;
+  streamUrl?: string;
   downloadMp3Url: string;
   downloadWavUrl: string;
   cached: boolean;

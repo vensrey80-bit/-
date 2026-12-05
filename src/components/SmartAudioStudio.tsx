@@ -248,8 +248,12 @@ export function SmartAudioStudio({
         onProgress: (ev) => setProgress(ev),
       });
 
-      const blobUrl = base64ToBlobUrl(result.audioBase64, result.mimeType || "audio/mpeg");
-      blobUrlsToRevokeRef.current.push(blobUrl);
+      const blobUrl = result.audioBase64
+        ? base64ToBlobUrl(result.audioBase64, result.mimeType || "audio/mpeg")
+        : result.streamUrl || `${result.downloadMp3Url}&inline=1`;
+      if (result.audioBase64) {
+        blobUrlsToRevokeRef.current.push(blobUrl);
+      }
 
       const cleanTitle =
         title.trim() ||
@@ -409,10 +413,9 @@ export function SmartAudioStudio({
             <textarea
               id="studio-text-input"
               rows={7}
-              maxLength={8000}
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="វាយ ឬបិទភ្ជាប់អត្ថបទភាសាខ្មែរនៅទីនេះ..."
+              placeholder="វាយ ឬបិទភ្ជាប់អត្ថបទភាសាខ្មែរនៅទីនេះ (គ្មានដែនកំណត់តួអក្សរ)..."
               className="w-full rounded-lg border border-[#E5DFD3] bg-[#FBF9F5] p-3.5 text-base leading-relaxed text-[#1C1917] placeholder:text-[#A8A29E] focus-visible:outline-2 focus-visible:outline-[#1E3A8A] dark:border-[#2C2924] dark:bg-[#141311] dark:text-[#F5F2EB]"
             />
 
@@ -422,8 +425,9 @@ export function SmartAudioStudio({
                 <span>
                   តួអក្សរ៖{" "}
                   <span className="font-mono-tabular font-medium text-[#1C1917] dark:text-[#F5F2EB]">
-                    {charCount} / 8,000
-                  </span>
+                    {charCount.toLocaleString()}
+                  </span>{" "}
+                  <span>(គ្មានដែនកំណត់)</span>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
